@@ -32,6 +32,9 @@
       max-height: 260px;
       object-fit: cover;
     }
+    video.hidden {
+      display: none;
+    }
     .row {
       display: flex;
       gap: 8px;
@@ -61,6 +64,13 @@
     }
     button.secondary {
       background: #5f6368;
+    }
+    button.off {
+      background: #b06000;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
     .result {
       margin-top: 14px;
@@ -92,12 +102,13 @@
   <div class="box">
     <h2>駐車料金計算</h2>
 
-    <video id="video" autoplay playsinline muted></video>
+    <video id="video" class="hidden" autoplay playsinline muted></video>
     <canvas id="canvas" style="display:none;"></canvas>
 
     <div class="row">
-      <button id="toggleAuto" type="button">自動スキャン: ON</button>
-      <button id="scanNow" type="button" class="secondary">今すぐ解析</button>
+      <button id="toggleCamera" type="button" class="off">カメラ: OFF</button>
+      <button id="toggleAuto" type="button" disabled>自動スキャン: ON</button>
+      <button id="scanNow" type="button" class="secondary" disabled>今すぐ解析</button>
     </div>
 
     <div class="row">
@@ -112,7 +123,7 @@
       <button id="calcBtn" type="button">計算</button>
     </div>
 
-    <div id="status" class="status">カメラを起動中...</div>
+    <div id="status" class="status">カメラはOFFです（手入力でも計算できます）</div>
 
     <div class="result">
       <div id="detail" class="detail">「HH時MM分」をカメラで読み取るか、時刻を入力してください</div>
@@ -127,11 +138,16 @@
     const statusEl = document.getElementById('status');
     const detailEl = document.getElementById('detail');
     const feeEl = document.getElementById('fee');
+    const toggleCameraBtn = document.getElementById('toggleCamera');
     const toggleAutoBtn = document.getElementById('toggleAuto');
+    const scanNowBtn = document.getElementById('scanNow');
 
+    let cameraEnabled = false;
     let autoScan = true;
     let busy = false;
+    let stream = null;
     let worker = null;
+    let scanTimer = null;
 
     // 全角数字・全角コロンを半角に変換
     function normalizeInput(str) {
@@ -157,20 +173,17 @@
     function parseManualTime(raw) {
       const s = normalizeInput(raw);
 
-      // 1. HH時MM分（例: 14時30分, 9時5分）
       let m = s.match(/^([01]?\d|2[0-3])\s*時\s*([0-5]?\d)\s*分$/);
       if (m) {
         return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
       }
 
-      // 2. HH:MM（例: 14:30, 9:05）
       m = s.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
       if (m) {
         return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
       }
 
-      // 3. HHMM（4桁数字、例: 1430, 0905）
-      m = s.match(/^([01]\d|2[0-3])([0-5]\d)$/);
+      m = s.match(/^([01]?\d|2[0-3])([0-5]\d)$/);
       if (m) {
         return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
       }
@@ -190,7 +203,6 @@
       const entryMin = h * 60 + min;
       let nowMin = now.getHours() * 60 + now.getMinutes();
 
-      // 日付をまたいだ場合の補正
       if (nowMin < entryMin) {
         nowMin += 24 * 60;
       }
@@ -217,31 +229,69 @@
       applyParsedTime(parsed, '手入力');
     }
 
-    async function initCamera() {
+    function setCameraControlsState(enabled) {
+      toggleAutoBtn.disabled = !enabled;
+      scanNowBtn.disabled = !enabled;
+      if (enabled) {
+        toggleCameraBtn.textContent = 'カメラ: ON';
+        toggleCameraBtn.className = '';
+        video.classList.remove('hidden');
+      } else {
+        toggleCameraBtn.textContent = 'カメラ: OFF';
+        toggleCameraBtn.className = 'off';
+        video.classList.add('hidden');
+      }
+    }
+
+    async function turnCameraOn() {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
+        statusEl.textContent = 'カメラを起動中...';
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' },
           audio: false
         });
         video.srcObject = stream;
-        statusEl.textContent = 'OCRエンジン準備中...';
+        cameraEnabled = true;
+        setCameraControlsState(true);
 
-        // 「時」「分」と数字を認識できるよう jpn+eng を指定
-        worker = await Tesseract.createWorker('jpn+eng');
+        if (!worker) {
+          statusEl.textContent = 'OCRエンジン準備中...';
+          worker = await Tesseract.createWorker('jpn+eng');
+        }
+
         statusEl.textContent = '「HH時MM分」にカメラを向けてください';
 
-        setInterval(() => {
-          if (autoScan && !busy) {
+        if (scanTimer) clearInterval(scanTimer);
+        scanTimer = setInterval(() => {
+          if (cameraEnabled && autoScan && !busy) {
             runOcr();
           }
         }, 1500);
       } catch (e) {
-        statusEl.textContent = 'カメラは未使用または利用不可です（HTTPS / localhost で開くと利用可能、手入力も可）';
+        turnCameraOff(false);
+        statusEl.textContent = 'カメラを起動できませんでした（HTTPS / localhost や権限を確認してください。手入力は利用可）';
+      }
+    }
+
+    function turnCameraOff(updateMessage = true) {
+      cameraEnabled = false;
+      if (scanTimer) {
+        clearInterval(scanTimer);
+        scanTimer = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop());
+        stream = null;
+      }
+      video.srcObject = null;
+      setCameraControlsState(false);
+      if (updateMessage) {
+        statusEl.textContent = 'カメラはOFFです（手入力でも計算できます）';
       }
     }
 
     async function runOcr() {
-      if (!worker || video.readyState < 2) return;
+      if (!cameraEnabled || !worker || video.readyState < 2) return;
       busy = true;
       try {
         canvas.width = video.videoWidth;
@@ -249,6 +299,8 @@
         canvas.getContext('2d').drawImage(video, 0, 0);
 
         const { data: { text } } = await worker.recognize(canvas);
+        if (!cameraEnabled) return;
+
         const parsed = extractJapaneseTimeFromOcrText(text);
         if (parsed) {
           const jpFormatted = `${String(parsed.hour).padStart(2, '0')}時${String(parsed.minute).padStart(2, '0')}分`;
@@ -261,13 +313,23 @@
       }
     }
 
+    toggleCameraBtn.addEventListener('click', () => {
+      if (cameraEnabled) {
+        turnCameraOff(true);
+      } else {
+        turnCameraOn();
+      }
+    });
+
     toggleAutoBtn.addEventListener('click', () => {
       autoScan = !autoScan;
       toggleAutoBtn.textContent = `自動スキャン: ${autoScan ? 'ON' : 'OFF'}`;
     });
 
-    document.getElementById('scanNow').addEventListener('click', () => {
-      if (!busy) runOcr();
+    scanNowBtn.addEventListener('click', () => {
+      if (cameraEnabled && !busy) {
+        runOcr();
+      }
     });
 
     document.getElementById('calcBtn').addEventListener('click', () => {
@@ -280,7 +342,7 @@
       }
     });
 
-    initCamera();
+    setCameraControlsState(false);
   </script>
 </body>
 </html>
