@@ -108,6 +108,7 @@
       font-size: 12px;
       color: #666;
       margin-top: 8px;
+      word-break: break-all;
     }
     .summary {
       margin-top: 16px;
@@ -175,7 +176,7 @@
       <input
         id="timeInput"
         type="text"
-        placeholder="14時30分 / 14:30"
+        placeholder="10時01分 / 10:01"
         maxlength="10"
         inputmode="numeric"
       />
@@ -302,7 +303,7 @@
       summaryTotalEl.innerHTML = `<span>合計: ${totalCars}台</span><span>総額: ${totalYen.toLocaleString()}円</span>`;
     }
 
-    // 全角数字・全角コロンを半角に変換
+    // 全角数字・全角コロン・O/oの誤読を補正
     function normalizeInput(str) {
       return String(str)
         .replace(/[０-９]/g, (s) => String.fromCharCode(s.charCodeAt(0) - 0xfee0))
@@ -310,16 +311,32 @@
         .trim();
     }
 
-    // カメラOCR専用: "HH時MM分" の表記だけに限定して抽出
-    function extractJapaneseTimeFromOcrText(text) {
-      const cleaned = normalizeInput(text);
-      const m = cleaned.match(/([01]?\d|2[0-3])\s*時\s*([0-5]?\d)\s*分/);
-      if (!m) return null;
+    function cleanOcrText(text) {
+      return normalizeInput(text)
+        .replace(/[ＯOo]/g, '0')
+        .replace(/\s+/g, ' ');
+    }
 
-      return {
-        hour: parseInt(m[1], 10),
-        minute: parseInt(m[2], 10)
-      };
+    // カメラOCR専用: "HH時MM分" の表記だけを抽出（10時01分 など）
+    function extractJapaneseTimeFromOcrText(text) {
+      const cleaned = cleanOcrText(text);
+
+      // まず「入場日時」以降があればそこを優先
+      const afterEntry = cleaned.includes('入場日時')
+        ? cleaned.slice(cleaned.indexOf('入場日時'))
+        : cleaned;
+
+      const targets = [afterEntry, cleaned];
+      for (const target of targets) {
+        const m = target.match(/(?:^|[^\d])([01]?\d|2[0-3])\s*時\s*([0-5]?\d)\s*分/);
+        if (m) {
+          return {
+            hour: parseInt(m[1], 10),
+            minute: parseInt(m[2], 10)
+          };
+        }
+      }
+      return null;
     }
 
     // 手入力用: "HH時MM分"、"HH:MM"、"HHMM" に対応
@@ -344,19 +361,13 @@
       return null;
     }
 
-    // 入庫時刻が 22:30 〜 翌07:00 の夜間対象時間帯か判定
     function isNightFlatRateEntry(hour, minute) {
       const entryTotalMin = hour * 60 + minute;
-      const nightStartMin = 22 * 60 + 30; // 1350分 (22:30)
-      const nightEndMin = 7 * 60;         // 420分 (07:00)
+      const nightStartMin = 22 * 60 + 30;
+      const nightEndMin = 7 * 60;
       return entryTotalMin >= nightStartMin || entryTotalMin < nightEndMin;
     }
 
-    // 料金計算:
-    // - 22:30〜翌07:00入庫: 500円
-    // - 60分以下: 0円
-    // - 61分〜120分: 200円
-    // - 121分〜180分: 300円（以降 Math.ceil(minutes / 60) * 100 円）
     function calcFee(minutes, hour, minute) {
       if (isNightFlatRateEntry(hour, minute)) {
         return 500;
@@ -392,7 +403,6 @@
       feeEl.textContent = fee === 0 ? '無料 (0円)' : `${fee} 円`;
       feeEl.className = fee === 0 ? 'fee free' : 'fee';
 
-      // 手入力で計算したらBSなしで次の数字を打てるようクリア＆フォーカス
       if (sourceLabel === '手入力') {
         timeInput.value = '';
         timeInput.focus();
@@ -404,7 +414,7 @@
       if (!parsed) {
         currentCalculatedFee = null;
         addCountBtn.disabled = true;
-        detailEl.textContent = '時刻は HH時MM分 / HH:MM / HHMM（例: 14時30分, 14:30, 1430）で入力してください';
+        detailEl.textContent = '時刻は HH時MM分 / HH:MM / HHMM（例: 10時01分, 10:01, 1001）で入力してください';
         feeEl.textContent = '-';
         feeEl.className = 'fee';
         timeInput.focus();
@@ -444,7 +454,7 @@
           worker = await Tesseract.createWorker('jpn+eng');
         }
 
-        statusEl.textContent = '「HH時MM分」にカメラを向けてください';
+        statusEl.textContent = '「10時01分」などの「HH時MM分」にカメラを向けてください';
 
         if (scanTimer) clearInterval(scanTimer);
         scanTimer = setInterval(() => {
@@ -475,14 +485,24 @@
       }
     }
 
+    // レシートの白飛び・背景ノイズを抑える前処理
+    function drawPreprocessedFrame() {
+      const w = video.videoWidth;
+      const h = video.videoHeight;
+      canvas.width = w;
+      canvas.height = h;
+
+      const ctx = canvas.getContext('2d');
+      ctx.filter = 'grayscale(100%) contrast(165%) brightness(105%)';
+      ctx.drawImage(video, 0, 0, w, h);
+      ctx.filter = 'none';
+    }
+
     async function runOcr() {
       if (!cameraEnabled || !worker || video.readyState < 2) return;
       busy = true;
       try {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        canvas.getContext('2d').drawImage(video, 0, 0);
-
+        drawPreprocessedFrame();
         const { data: { text } } = await worker.recognize(canvas);
         if (!cameraEnabled) return;
 
@@ -492,6 +512,11 @@
           timeInput.value = jpFormatted;
           applyParsedTime(parsed, 'カメラ');
           statusEl.textContent = `検出: ${jpFormatted}`;
+        } else {
+          const compact = cleanOcrText(text).slice(0, 60);
+          if (compact) {
+            statusEl.textContent = `未検出（読取: ${compact}）`;
+          }
         }
       } finally {
         busy = false;
