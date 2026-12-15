@@ -391,6 +391,12 @@
       detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分${rateNote}`;
       feeEl.textContent = fee === 0 ? '無料 (0円)' : `${fee} 円`;
       feeEl.className = fee === 0 ? 'fee free' : 'fee';
+
+      // 手入力で計算したらBSなしで次の数字を打てるようクリア＆フォーカス
+      if (sourceLabel === '手入力') {
+        timeInput.value = '';
+        timeInput.focus();
+      }
     }
 
     function updateCalculationFromManual(rawInput) {
@@ -401,6 +407,8 @@
         detailEl.textContent = '時刻は HH時MM分 / HH:MM / HHMM（例: 14時30分, 14:30, 1430）で入力してください';
         feeEl.textContent = '-';
         feeEl.className = 'fee';
+        timeInput.focus();
+        timeInput.select();
         return;
       }
       applyParsedTime(parsed, '手入力');
@@ -503,6 +511,7 @@
       detailEl.textContent = `${key}円を1台追加しました。次の時刻を入力してください`;
       feeEl.textContent = '-';
       feeEl.className = 'fee';
+      timeInput.focus();
     });
 
     document.getElementById('resetSummaryBtn').addEventListener('click', () => {
@@ -538,6 +547,12 @@
     timeInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         updateCalculationFromManual(timeInput.value);
+      }
+    });
+
+    timeInput.addEventListener('focus', () => {
+      if (timeInput.value) {
+        timeInput.select();
       }
     });
 
