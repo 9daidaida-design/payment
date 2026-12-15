@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>駐車料金計算（HH時MM分OCR）</title>
+  <title>駐車料金計算・集計</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
     body {
@@ -24,6 +24,10 @@
     h2 {
       margin: 0 0 12px;
       font-size: 20px;
+    }
+    h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
     }
     video {
       width: 100%;
@@ -65,6 +69,15 @@
     button.secondary {
       background: #5f6368;
     }
+    button.add {
+      background: #137333;
+      font-weight: bold;
+    }
+    button.danger {
+      background: #d93025;
+      font-size: 12px;
+      padding: 6px 10px;
+    }
     button.off {
       background: #b06000;
     }
@@ -95,6 +108,52 @@
       font-size: 12px;
       color: #666;
       margin-top: 8px;
+    }
+    .summary {
+      margin-top: 16px;
+      padding: 14px;
+      background: #f8f9fa;
+      border: 1px solid #e0e0e0;
+      border-radius: 8px;
+    }
+    .summary-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .summary-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+    .summary-list li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 0;
+      border-bottom: 1px solid #eceff1;
+      font-size: 16px;
+      font-weight: bold;
+    }
+    .summary-list li:last-child {
+      border-bottom: none;
+    }
+    .minus-btn {
+      background: #dadce0;
+      color: #202124;
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+    .summary-total {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 2px solid #dadce0;
+      font-size: 14px;
+      color: #3c4043;
+      display: flex;
+      justify-content: space-between;
     }
   </style>
 </head>
@@ -128,10 +187,29 @@
     <div class="result">
       <div id="detail" class="detail">「HH時MM分」をカメラで読み取るか、時刻を入力してください</div>
       <div id="fee" class="fee">-</div>
+      <div class="row">
+        <button id="addCountBtn" type="button" class="add" disabled>集計に追加（+1台）</button>
+      </div>
+    </div>
+
+    <div class="summary">
+      <div class="summary-header">
+        <h3>集計結果</h3>
+        <button id="resetSummaryBtn" type="button" class="danger">集計リセット</button>
+      </div>
+      <ul id="summaryList" class="summary-list">
+        <li style="font-weight:normal; color:#666; font-size:14px;">まだ記録がありません</li>
+      </ul>
+      <div id="summaryTotal" class="summary-total">
+        <span>合計: 0台</span>
+        <span>総額: 0円</span>
+      </div>
     </div>
   </div>
 
   <script>
+    const STORAGE_KEY = 'parking_fee_counts_v1';
+
     const video = document.getElementById('video');
     const canvas = document.getElementById('canvas');
     const timeInput = document.getElementById('timeInput');
@@ -141,6 +219,9 @@
     const toggleCameraBtn = document.getElementById('toggleCamera');
     const toggleAutoBtn = document.getElementById('toggleAuto');
     const scanNowBtn = document.getElementById('scanNow');
+    const addCountBtn = document.getElementById('addCountBtn');
+    const summaryListEl = document.getElementById('summaryList');
+    const summaryTotalEl = document.getElementById('summaryTotal');
 
     let cameraEnabled = false;
     let autoScan = true;
@@ -148,6 +229,79 @@
     let stream = null;
     let worker = null;
     let scanTimer = null;
+    let currentCalculatedFee = null;
+
+    // 集計データ { "0": 2, "200": 5, ... }
+    let feeCounts = loadCounts();
+
+    function loadCounts() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        return saved ? JSON.parse(saved) : {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function saveCounts() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(feeCounts));
+      } catch (e) {
+        // ストレージ制限時はメモリ上のみ保持
+      }
+    }
+
+    function renderSummary() {
+      const entries = Object.entries(feeCounts)
+        .map(([feeStr, count]) => ({ fee: Number(feeStr), count: Number(count) }))
+        .filter((item) => item.count > 0)
+        .sort((a, b) => a.fee - b.fee);
+
+      summaryListEl.innerHTML = '';
+
+      if (entries.length === 0) {
+        const li = document.createElement('li');
+        li.style.fontWeight = 'normal';
+        li.style.color = '#666';
+        li.style.fontSize = '14px';
+        li.textContent = 'まだ記録がありません';
+        summaryListEl.appendChild(li);
+        summaryTotalEl.innerHTML = '<span>合計: 0台</span><span>総額: 0円</span>';
+        return;
+      }
+
+      let totalCars = 0;
+      let totalYen = 0;
+
+      entries.forEach(({ fee, count }) => {
+        totalCars += count;
+        totalYen += fee * count;
+
+        const li = document.createElement('li');
+        const label = document.createElement('span');
+        label.textContent = `${fee}円 ${count}台`;
+
+        const minusBtn = document.createElement('button');
+        minusBtn.type = 'button';
+        minusBtn.className = 'minus-btn';
+        minusBtn.textContent = '-1';
+        minusBtn.addEventListener('click', () => {
+          if (feeCounts[fee] > 1) {
+            feeCounts[fee] -= 1;
+          } else {
+            delete feeCounts[fee];
+          }
+          saveCounts();
+          renderSummary();
+        });
+
+        li.appendChild(label);
+        li.appendChild(minusBtn);
+        summaryListEl.appendChild(li);
+      });
+
+      summaryTotalEl.innerHTML = `<span>合計: ${totalCars}台</span><span>総額: ${totalYen.toLocaleString()}円</span>`;
+    }
 
     // 全角数字・全角コロンを半角に変換
     function normalizeInput(str) {
@@ -157,7 +311,7 @@
         .trim();
     }
 
-    // カメラOCR専用: "HH時MM分" の表記だけに限定して抽出（例: 14時30分, 09時05分, 9時5分）
+    // カメラOCR専用: "HH時MM分" の表記だけに限定して抽出
     function extractJapaneseTimeFromOcrText(text) {
       const cleaned = normalizeInput(text);
       const m = cleaned.match(/([01]?\d|2[0-3])\s*時\s*([0-5]?\d)\s*分/);
@@ -213,6 +367,9 @@
       const rem = diff % 60;
       const jpFormatted = `${String(h).padStart(2, '0')}時${String(min).padStart(2, '0')}分`;
 
+      currentCalculatedFee = fee;
+      addCountBtn.disabled = false;
+
       detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分`;
       feeEl.textContent = fee === 0 ? '無料 (0円)' : `${fee} 円`;
       feeEl.className = fee === 0 ? 'fee free' : 'fee';
@@ -221,6 +378,8 @@
     function updateCalculationFromManual(rawInput) {
       const parsed = parseManualTime(rawInput);
       if (!parsed) {
+        currentCalculatedFee = null;
+        addCountBtn.disabled = true;
         detailEl.textContent = '時刻は HH時MM分 / HH:MM / HHMM（例: 14時30分, 14:30, 1430）で入力してください';
         feeEl.textContent = '-';
         feeEl.className = 'fee';
@@ -313,6 +472,29 @@
       }
     }
 
+    addCountBtn.addEventListener('click', () => {
+      if (currentCalculatedFee === null) return;
+      const key = String(currentCalculatedFee);
+      feeCounts[key] = (feeCounts[key] || 0) + 1;
+      saveCounts();
+      renderSummary();
+
+      // 次の入力がすぐできるように入力欄と計算結果をクリア
+      timeInput.value = '';
+      currentCalculatedFee = null;
+      addCountBtn.disabled = true;
+      detailEl.textContent = `${key}円を1台追加しました。次の時刻を入力してください`;
+      feeEl.textContent = '-';
+      feeEl.className = 'fee';
+    });
+
+    document.getElementById('resetSummaryBtn').addEventListener('click', () => {
+      if (!confirm('集計データをすべてリセットしますか？')) return;
+      feeCounts = {};
+      saveCounts();
+      renderSummary();
+    });
+
     toggleCameraBtn.addEventListener('click', () => {
       if (cameraEnabled) {
         turnCameraOff(true);
@@ -343,6 +525,7 @@
     });
 
     setCameraControlsState(false);
+    renderSummary();
   </script>
 </body>
 </html>
