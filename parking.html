@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>駐車料金計算</title>
+  <title>駐車料金計算（HH時MM分OCR）</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
     body {
@@ -45,7 +45,7 @@
     input[type="text"] {
       font-size: 18px;
       padding: 8px 10px;
-      width: 130px;
+      width: 140px;
       text-align: center;
       border: 1px solid #dadce0;
       border-radius: 8px;
@@ -105,8 +105,8 @@
       <input
         id="timeInput"
         type="text"
-        placeholder="14:30 / 1430"
-        maxlength="5"
+        placeholder="14時30分 / 14:30"
+        maxlength="10"
         inputmode="numeric"
       />
       <button id="calcBtn" type="button">計算</button>
@@ -115,7 +115,7 @@
     <div id="status" class="status">カメラを起動中...</div>
 
     <div class="result">
-      <div id="detail" class="detail">入庫時刻（HH:MM または HHMM）を入力するかカメラで読み取ってください</div>
+      <div id="detail" class="detail">「HH時MM分」をカメラで読み取るか、時刻を入力してください</div>
       <div id="fee" class="fee">-</div>
     </div>
   </div>
@@ -141,37 +141,36 @@
         .trim();
     }
 
-    // "HH:MM" または "HHMM" を { hour, minute } に変換（不正な時刻は null）
-    function parseTimeFlexible(raw) {
-      const s = normalizeInput(raw);
+    // カメラOCR専用: "HH時MM分" の表記だけに限定して抽出（例: 14時30分, 09時05分, 9時5分）
+    function extractJapaneseTimeFromOcrText(text) {
+      const cleaned = normalizeInput(text);
+      const m = cleaned.match(/([01]?\d|2[0-3])\s*時\s*([0-5]?\d)\s*分/);
+      if (!m) return null;
 
-      // 1. HH:MM 形式（例: 14:30, 09:05, 9:05）
-      let m = s.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
-      if (m) {
-        return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
-      }
-
-      // 2. HHMM 形式（4桁数字、例: 1430, 0905）
-      m = s.match(/^([01]\d|2[0-3])([0-5]\d)$/);
-      if (m) {
-        return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
-      }
-
-      return null;
+      return {
+        hour: parseInt(m[1], 10),
+        minute: parseInt(m[2], 10)
+      };
     }
 
-    // OCR結果テキストから HH:MM または HHMM を抽出
-    function extractTimeFromOcrText(text) {
-      const cleaned = normalizeInput(text);
+    // 手入力用: "HH時MM分"、"HH:MM"、"HHMM" に対応
+    function parseManualTime(raw) {
+      const s = normalizeInput(raw);
 
-      // HH:MM 優先
-      let m = cleaned.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+      // 1. HH時MM分（例: 14時30分, 9時5分）
+      let m = s.match(/^([01]?\d|2[0-3])\s*時\s*([0-5]?\d)\s*分$/);
       if (m) {
         return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
       }
 
-      // HHMM（4桁数字）
-      m = cleaned.match(/\b([01]\d|2[0-3])([0-5]\d)\b/);
+      // 2. HH:MM（例: 14:30, 9:05）
+      m = s.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+      if (m) {
+        return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
+      }
+
+      // 3. HHMM（4桁数字、例: 1430, 0905）
+      m = s.match(/^([01]\d|2[0-3])([0-5]\d)$/);
       if (m) {
         return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
       }
@@ -185,15 +184,7 @@
       return (Math.floor(minutes / 60) + 1) * 100;
     }
 
-    function updateCalculation(rawInput) {
-      const parsed = parseTimeFlexible(rawInput);
-      if (!parsed) {
-        detailEl.textContent = '時刻は HH:MM または HHMM（例: 14:30 / 1430）で入力してください';
-        feeEl.textContent = '-';
-        feeEl.className = 'fee';
-        return;
-      }
-
+    function applyParsedTime(parsed, sourceLabel) {
       const { hour: h, minute: min } = parsed;
       const now = new Date();
       const entryMin = h * 60 + min;
@@ -208,11 +199,22 @@
       const fee = calcFee(diff);
       const hrs = Math.floor(diff / 60);
       const rem = diff % 60;
-      const formatted = `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+      const jpFormatted = `${String(h).padStart(2, '0')}時${String(min).padStart(2, '0')}分`;
 
-      detailEl.textContent = `入庫 ${formatted} ／ 経過 ${hrs}時間${rem}分`;
+      detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分`;
       feeEl.textContent = fee === 0 ? '無料 (0円)' : `${fee} 円`;
       feeEl.className = fee === 0 ? 'fee free' : 'fee';
+    }
+
+    function updateCalculationFromManual(rawInput) {
+      const parsed = parseManualTime(rawInput);
+      if (!parsed) {
+        detailEl.textContent = '時刻は HH時MM分 / HH:MM / HHMM（例: 14時30分, 14:30, 1430）で入力してください';
+        feeEl.textContent = '-';
+        feeEl.className = 'fee';
+        return;
+      }
+      applyParsedTime(parsed, '手入力');
     }
 
     async function initCamera() {
@@ -224,9 +226,9 @@
         video.srcObject = stream;
         statusEl.textContent = 'OCRエンジン準備中...';
 
-        worker = await Tesseract.createWorker('eng');
-        await worker.setParameters({ tessedit_char_whitelist: '0123456789:' });
-        statusEl.textContent = 'レシートの HH:MM / HHMM にカメラを向けるか、手入力してください';
+        // 「時」「分」と数字を認識できるよう jpn+eng を指定
+        worker = await Tesseract.createWorker('jpn+eng');
+        statusEl.textContent = '「HH時MM分」にカメラを向けてください';
 
         setInterval(() => {
           if (autoScan && !busy) {
@@ -234,7 +236,7 @@
           }
         }, 1500);
       } catch (e) {
-        statusEl.textContent = 'カメラは未使用または利用不可です（手入力で計算できます）';
+        statusEl.textContent = 'カメラは未使用または利用不可です（HTTPS / localhost で開くと利用可能、手入力も可）';
       }
     }
 
@@ -247,12 +249,12 @@
         canvas.getContext('2d').drawImage(video, 0, 0);
 
         const { data: { text } } = await worker.recognize(canvas);
-        const parsed = extractTimeFromOcrText(text);
+        const parsed = extractJapaneseTimeFromOcrText(text);
         if (parsed) {
-          const formatted = `${String(parsed.hour).padStart(2, '0')}:${String(parsed.minute).padStart(2, '0')}`;
-          timeInput.value = formatted;
-          updateCalculation(formatted);
-          statusEl.textContent = `検出: ${formatted}`;
+          const jpFormatted = `${String(parsed.hour).padStart(2, '0')}時${String(parsed.minute).padStart(2, '0')}分`;
+          timeInput.value = jpFormatted;
+          applyParsedTime(parsed, 'カメラ');
+          statusEl.textContent = `検出: ${jpFormatted}`;
         }
       } finally {
         busy = false;
@@ -269,12 +271,12 @@
     });
 
     document.getElementById('calcBtn').addEventListener('click', () => {
-      updateCalculation(timeInput.value);
+      updateCalculationFromManual(timeInput.value);
     });
 
     timeInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
-        updateCalculation(timeInput.value);
+        updateCalculationFromManual(timeInput.value);
       }
     });
 
