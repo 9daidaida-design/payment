@@ -208,7 +208,7 @@
   </div>
 
   <script>
-    const STORAGE_KEY = 'parking_fee_counts_v1';
+    const STORAGE_KEY = 'parking_fee_counts_v2';
 
     const video = document.getElementById('video');
     const canvas = document.getElementById('canvas');
@@ -231,7 +231,6 @@
     let scanTimer = null;
     let currentCalculatedFee = null;
 
-    // 集計データ { "0": 2, "200": 5, ... }
     let feeCounts = loadCounts();
 
     function loadCounts() {
@@ -345,10 +344,27 @@
       return null;
     }
 
-    // 料金計算: 60分未満は無料、60分〜119分は200円、以降1時間ごとに+100円
-    function calcFee(minutes) {
-      if (minutes < 60) return 0;
-      return (Math.floor(minutes / 60) + 1) * 100;
+    // 入庫時刻が 22:30 〜 翌07:00 の夜間対象時間帯か判定
+    function isNightFlatRateEntry(hour, minute) {
+      const entryTotalMin = hour * 60 + minute;
+      const nightStartMin = 22 * 60 + 30; // 1350分 (22:30)
+      const nightEndMin = 7 * 60;         // 420分 (07:00)
+      return entryTotalMin >= nightStartMin || entryTotalMin < nightEndMin;
+    }
+
+    // 料金計算:
+    // - 22:30〜翌07:00入庫: 500円
+    // - 60分以下: 0円
+    // - 61分〜120分: 200円
+    // - 121分〜180分: 300円（以降 Math.ceil(minutes / 60) * 100 円）
+    function calcFee(minutes, hour, minute) {
+      if (isNightFlatRateEntry(hour, minute)) {
+        return 500;
+      }
+      if (minutes <= 60) {
+        return 0;
+      }
+      return Math.ceil(minutes / 60) * 100;
     }
 
     function applyParsedTime(parsed, sourceLabel) {
@@ -362,7 +378,8 @@
       }
 
       const diff = nowMin - entryMin;
-      const fee = calcFee(diff);
+      const nightFlat = isNightFlatRateEntry(h, min);
+      const fee = calcFee(diff, h, min);
       const hrs = Math.floor(diff / 60);
       const rem = diff % 60;
       const jpFormatted = `${String(h).padStart(2, '0')}時${String(min).padStart(2, '0')}分`;
@@ -370,7 +387,8 @@
       currentCalculatedFee = fee;
       addCountBtn.disabled = false;
 
-      detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分`;
+      const rateNote = nightFlat ? ' ／ 夜間対象（22:30〜翌7:00）' : '';
+      detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分${rateNote}`;
       feeEl.textContent = fee === 0 ? '無料 (0円)' : `${fee} 円`;
       feeEl.className = fee === 0 ? 'fee free' : 'fee';
     }
@@ -479,7 +497,6 @@
       saveCounts();
       renderSummary();
 
-      // 次の入力がすぐできるように入力欄と計算結果をクリア
       timeInput.value = '';
       currentCalculatedFee = null;
       addCountBtn.disabled = true;
