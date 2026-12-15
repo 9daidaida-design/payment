@@ -94,6 +94,7 @@
     .detail {
       font-size: 14px;
       color: #3c4043;
+      line-height: 1.5;
     }
     .fee {
       margin-top: 6px;
@@ -209,7 +210,7 @@
   </div>
 
   <script>
-    const STORAGE_KEY = 'parking_fee_counts_v2';
+    const STORAGE_KEY = 'parking_fee_counts_v3';
 
     const video = document.getElementById('video');
     const canvas = document.getElementById('canvas');
@@ -303,7 +304,6 @@
       summaryTotalEl.innerHTML = `<span>合計: ${totalCars}台</span><span>総額: ${totalYen.toLocaleString()}円</span>`;
     }
 
-    // 全角数字・全角コロン・O/oの誤読を補正
     function normalizeInput(str) {
       return String(str)
         .replace(/[０-９]/g, (s) => String.fromCharCode(s.charCodeAt(0) - 0xfee0))
@@ -317,11 +317,9 @@
         .replace(/\s+/g, ' ');
     }
 
-    // カメラOCR専用: "HH時MM分" の表記だけを抽出（10時01分 など）
     function extractJapaneseTimeFromOcrText(text) {
       const cleaned = cleanOcrText(text);
 
-      // まず「入場日時」以降があればそこを優先
       const afterEntry = cleaned.includes('入場日時')
         ? cleaned.slice(cleaned.indexOf('入場日時'))
         : cleaned;
@@ -339,7 +337,6 @@
       return null;
     }
 
-    // 手入力用: "HH時MM分"、"HH:MM"、"HHMM" に対応
     function parseManualTime(raw) {
       const s = normalizeInput(raw);
 
@@ -361,47 +358,127 @@
       return null;
     }
 
-    function isNightFlatRateEntry(hour, minute) {
-      const entryTotalMin = hour * 60 + minute;
-      const nightStartMin = 22 * 60 + 30;
-      const nightEndMin = 7 * 60;
-      return entryTotalMin >= nightStartMin || entryTotalMin < nightEndMin;
+    // 通常時間帯（07:00〜22:29）の連続分数から料金を計算
+    // 60分以下: 0円、61〜120分: 200円、121〜180分: 300円（以降1時間毎+100円）
+    function calcNormalSegmentFee(minutes) {
+      if (minutes <= 0 || minutes <= 60) return 0;
+      return Math.ceil(minutes / 60) * 100;
     }
 
-    function calcFee(minutes, hour, minute) {
-      if (isNightFlatRateEntry(hour, minute)) {
-        return 500;
+    // [startMin, endMin)（1日=1440分単位の連続軸）における夜間枠（22:30〜翌07:00）との重なりを判定
+    function hasNightOverlap(startMin, endMin) {
+      const DAY = 1440;
+      const NIGHT_START = 22 * 60 + 30; // 1350
+      const NIGHT_END = 7 * 60;          // 420
+
+      const minDayIndex = Math.floor(startMin / DAY) - 1;
+      const maxDayIndex = Math.floor(endMin / DAY) + 1;
+
+      for (let d = minDayIndex; d <= maxDayIndex; d++) {
+        // 夜間区間 [d*1440 + 1350, (d+1)*1440 + 420)
+        const nStart = d * DAY + NIGHT_START;
+        const nEnd = (d + 1) * DAY + NIGHT_END;
+        const overlapStart = Math.max(startMin, nStart);
+        const overlapEnd = Math.min(endMin, nEnd);
+        if (overlapEnd > overlapStart) {
+          return true;
+        }
       }
-      if (minutes <= 60) {
-        return 0;
+      return false;
+    }
+
+    // [startMin, endMin) を「夜間(22:30〜翌07:00)」と「通常(07:00〜22:30)」に分割し、
+    // 通常区間の連続ブロックごとの料金 + 夜間枠500円（重なりがある場合）を合算する
+    function calcFeeBySegments(entryHour, entryMinute, nowHour, nowMinute) {
+      const DAY = 1440;
+      const NIGHT_START = 22 * 60 + 30; // 1350
+      const NIGHT_END = 7 * 60;          // 420
+
+      const startMin = entryHour * 60 + entryMinute;
+      let endMin = nowHour * 60 + nowMinute;
+      if (endMin < startMin) {
+        endMin += DAY;
       }
-      return Math.ceil(minutes / 60) * 100;
+
+      const totalMinutes = endMin - startMin;
+      if (totalMinutes <= 0) {
+        return {
+          fee: 0,
+          totalMinutes: 0,
+          hasNight: false,
+          normalSegments: []
+        };
+      }
+
+      // 区間境界（startMin, endMin, および各日の NIGHT_START / NIGHT_END）を集めてソート
+      const boundaries = new Set([startMin, endMin]);
+      const minDayIndex = Math.floor(startMin / DAY) - 1;
+      const maxDayIndex = Math.floor(endMin / DAY) + 1;
+
+      for (let d = minDayIndex; d <= maxDayIndex; d++) {
+        const b1 = d * DAY + NIGHT_END;
+        const b2 = d * DAY + NIGHT_START;
+        if (b1 > startMin && b1 < endMin) boundaries.add(b1);
+        if (b2 > startMin && b2 < endMin) boundaries.add(b2);
+      }
+
+      const sorted = Array.from(boundaries).sort((a, b) => a - b);
+      const normalSegments = [];
+      let normalFeeTotal = 0;
+
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const segStart = sorted[i];
+        const segEnd = sorted[i + 1];
+        const segLen = segEnd - segStart;
+        if (segLen <= 0) continue;
+
+        const mid = (segStart + segEnd) / 2;
+        const modDay = ((mid % DAY) + DAY) % DAY;
+        const isNight = modDay >= NIGHT_START || modDay < NIGHT_END;
+
+        if (!isNight) {
+          const segFee = calcNormalSegmentFee(segLen);
+          normalFeeTotal += segFee;
+          normalSegments.push({ minutes: segLen, fee: segFee });
+        }
+      }
+
+      const hasNight = hasNightOverlap(startMin, endMin);
+      const nightFee = hasNight ? 500 : 0;
+
+      return {
+        fee: normalFeeTotal + nightFee,
+        totalMinutes,
+        hasNight,
+        normalSegments
+      };
     }
 
     function applyParsedTime(parsed, sourceLabel) {
       const { hour: h, minute: min } = parsed;
       const now = new Date();
-      const entryMin = h * 60 + min;
-      let nowMin = now.getHours() * 60 + now.getMinutes();
+      const result = calcFeeBySegments(h, min, now.getHours(), now.getMinutes());
 
-      if (nowMin < entryMin) {
-        nowMin += 24 * 60;
-      }
-
-      const diff = nowMin - entryMin;
-      const nightFlat = isNightFlatRateEntry(h, min);
-      const fee = calcFee(diff, h, min);
-      const hrs = Math.floor(diff / 60);
-      const rem = diff % 60;
+      const hrs = Math.floor(result.totalMinutes / 60);
+      const rem = result.totalMinutes % 60;
       const jpFormatted = `${String(h).padStart(2, '0')}時${String(min).padStart(2, '0')}分`;
 
-      currentCalculatedFee = fee;
+      currentCalculatedFee = result.fee;
       addCountBtn.disabled = false;
 
-      const rateNote = nightFlat ? ' ／ 夜間対象（22:30〜翌7:00）' : '';
-      detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分${rateNote}`;
-      feeEl.textContent = fee === 0 ? '無料 (0円)' : `${fee} 円`;
-      feeEl.className = fee === 0 ? 'fee free' : 'fee';
+      const parts = [];
+      if (result.normalSegments.length > 0) {
+        const segTexts = result.normalSegments.map((s) => `${s.minutes}分:${s.fee}円`);
+        parts.push(`通常(${segTexts.join(' / ')})`);
+      }
+      if (result.hasNight) {
+        parts.push('夜間(22:30〜翌7:00):500円');
+      }
+      const breakdownText = parts.length > 0 ? ` ／ ${parts.join(' + ')}` : '';
+
+      detailEl.textContent = `入庫 ${jpFormatted}（${sourceLabel}） ／ 経過 ${hrs}時間${rem}分${breakdownText}`;
+      feeEl.textContent = result.fee === 0 ? '無料 (0円)' : `${result.fee} 円`;
+      feeEl.className = result.fee === 0 ? 'fee free' : 'fee';
 
       if (sourceLabel === '手入力') {
         timeInput.value = '';
@@ -454,7 +531,7 @@
           worker = await Tesseract.createWorker('jpn+eng');
         }
 
-        statusEl.textContent = '「10時01分」などの「HH時MM分」にカメラを向けてください';
+        statusEl.textContent = '「HH時MM分」にカメラを向けてください';
 
         if (scanTimer) clearInterval(scanTimer);
         scanTimer = setInterval(() => {
@@ -485,7 +562,6 @@
       }
     }
 
-    // レシートの白飛び・背景ノイズを抑える前処理
     function drawPreprocessedFrame() {
       const w = video.videoWidth;
       const h = video.videoHeight;
